@@ -1,0 +1,88 @@
+name: Retain latest AutoRelicWeapon release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  # Retry if the subscription index was still updating after publication.
+  schedule:
+    - cron: '43 4 * * *'
+
+permissions:
+  contents: write
+
+concurrency: arw-retain-latest
+
+jobs:
+  cleanup:
+    if: github.repository == 'pearl-eye/AutoRelicWeapon' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify public downloads and subscription before removing older releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_ID: ${{ github.event.release.id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'pearl-eye/AutoRelicWeapon'
+          $api = "https://api.github.com/repos/$repo/releases"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $pattern = '^cn-v(\d+\.\d+\.\d+\.\d+)-r\d+$'
+          $latest = Invoke-RestMethod "$api/latest" -Headers $headers
+          if ($env:PUBLISHED_ID -and $latest.id -ne $env:PUBLISHED_ID) { return }
+          if ($latest.draft -or $latest.prerelease -or $latest.tag_name -cnotmatch $pattern) {
+            throw 'Expected a stable AutoRelicWeapon release.'
+          }
+          $version = $Matches[1]
+          $page = 1
+          $older = do {
+            $batch = Invoke-RestMethod "${api}?per_page=100&page=$page" -Headers $headers
+            $batch | Where-Object {
+              !$_.draft -and !$_.prerelease -and $_.tag_name -cmatch $pattern -and
+              $_.id -ne $latest.id -and $_.published_at -lt $latest.published_at
+            }
+            $page++
+          } while ($batch.Count -eq 100)
+          if (!$older) { Write-Host 'No older stable releases.'; return }
+
+          $public = "https://github.com/$repo/releases"
+          $zip = "$public/download/$($latest.tag_name)/latest.zip"
+          $icon = "$public/latest/download/icon.png"
+          function Test-Manifest($entries) {
+            $item = @($entries | Where-Object InternalName -CEQ 'AutoRelicWeapon')
+            return $item.Count -eq 1 -and $item[0].AssemblyVersion -ceq $version -and
+              $item[0].DownloadLinkInstall -ceq $zip -and $item[0].DownloadLinkUpdate -ceq $zip -and
+              $item[0].DownloadLinkTesting -ceq $zip -and $item[0].IconUrl -ceq $icon
+          }
+
+          $index = 'https://raw.githubusercontent.com/pearl-eye/Dalamud-Plugins-CN/main/repo.json'
+          for ($attempt = 0; $attempt -lt 13; $attempt++) {
+            if ($attempt) { Start-Sleep -Seconds 15 }
+            $entries = Invoke-RestMethod "${index}?check=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+            if (Test-Manifest $entries) { break }
+          }
+          if (!(Test-Manifest $entries)) { throw 'Subscription is not ready. Keeping older releases.' }
+
+          $files = @{ 'latest.zip' = $zip; 'repo.json' = "$public/latest/download/repo.json"; 'icon.png' = $icon }
+          foreach ($name in $files.Keys) {
+            $asset = $latest.assets | Where-Object name -CEQ $name
+            if ($asset.state -ne 'uploaded' -or $asset.size -le 0) { throw "Missing $name" }
+            $path = Join-Path $env:RUNNER_TEMP $name
+            Invoke-WebRequest -Uri $files[$name] -OutFile $path -MaximumRetryCount 2 -RetryIntervalSec 3
+            if ("sha256:$((Get-FileHash -LiteralPath $path).Hash)" -ne $asset.digest) { throw "Invalid $name" }
+          }
+          $manifest = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'repo.json') | ConvertFrom-Json
+          if (!(Test-Manifest $manifest)) { throw 'Invalid release manifest.' }
+
+          foreach ($release in $older) {
+            $candidate = Invoke-RestMethod "$api/$($release.id)" -Headers $headers
+            if ($candidate.draft -or $candidate.prerelease -or $candidate.tag_name -cne $release.tag_name -or
+                $candidate.published_at -ne $release.published_at) { continue }
+            $current = Invoke-RestMethod "$api/latest" -Headers $headers
+            if ($current.id -ne $latest.id -or $current.updated_at -ne $latest.updated_at -or
+                $current.tag_name -cne $latest.tag_name) { throw 'Latest release changed.' }
+            Write-Host "Removing $($release.tag_name), keeping $($latest.tag_name)"
+            Invoke-RestMethod "$api/$($release.id)" -Headers $headers -Method Delete
+          }
