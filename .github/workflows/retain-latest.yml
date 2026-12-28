@@ -1,6 +1,10 @@
 name: Retain latest AutoRelicWeapon release
 
 on:
+  push:
+    branches: [dist]
+    paths:
+      - .github/workflows/retain-latest.yml
   release:
     types: [published]
   workflow_dispatch:
@@ -80,13 +84,37 @@ jobs:
           $manifest = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'repo.json') | ConvertFrom-Json
           if (!(Test-Manifest $manifest)) { throw 'Invalid release manifest.' }
 
+          $historyUrl = 'https://raw.githubusercontent.com/pearl-eye/Dalamud-Plugins-CN/main/download-history.json'
           foreach ($release in $older) {
+            $historyResponse = Invoke-WebRequest -Uri $historyUrl -Headers @{ 'Cache-Control' = 'no-cache' }
+            $history = [Text.Encoding]::UTF8.GetString($historyResponse.RawContentStream.ToArray()) | ConvertFrom-Json -AsHashtable
+            if ($history.schemaVersion -ne 1 -or !$history.assets) {
+              throw 'Download history is unavailable. Keeping older releases.'
+            }
+            $repoHistory = $history.assets[$repo.ToLowerInvariant()]
             $candidate = Invoke-RestMethod "$api/$($release.id)" -Headers $headers
             if ($candidate.draft -or $candidate.prerelease -or $candidate.tag_name -cne $release.tag_name -or
                 $candidate.published_at -ne $release.published_at) { continue }
             $current = Invoke-RestMethod "$api/latest" -Headers $headers
             if ($current.id -ne $latest.id -or $current.updated_at -ne $latest.updated_at -or
                 $current.tag_name -cne $latest.tag_name) { throw 'Latest release changed.' }
+            # Asset IDs are unique. Do not remove any older release until every
+            # plugin ZIP download count observed now is included in the public ledger.
+            $oldZips = @($candidate.assets | Where-Object name -CEQ 'latest.zip')
+            $covered = $null -ne $repoHistory -and $oldZips.Count -gt 0
+            foreach ($asset in $oldZips) {
+              if (!$covered) { break }
+              $record = $repoHistory[[string]$asset.id]
+              if ($null -eq $record -or $record.name -cne $asset.name -or
+                  $null -eq $record.download_count -or $null -eq $asset.download_count -or
+                  [long]$record.download_count -lt [long]$asset.download_count) {
+                $covered = $false
+              }
+            }
+            if (!$covered) {
+              Write-Warning "Download history is not caught up for $($release.tag_name); keeping it for the next retry."
+              continue
+            }
             Write-Host "Removing $($release.tag_name), keeping $($latest.tag_name)"
             Invoke-RestMethod "$api/$($release.id)" -Headers $headers -Method Delete
           }
