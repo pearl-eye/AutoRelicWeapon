@@ -58,10 +58,14 @@ jobs:
           }
 
           $index = 'https://raw.githubusercontent.com/pearl-eye/Dalamud-Plugins-CN/main/repo.json'
-          for ($attempt = 0; $attempt -lt 13; $attempt++) {
+          Write-Host "Waiting for subscription version $version ($($latest.tag_name))"
+          for ($attempt = 0; $attempt -lt 29; $attempt++) {
             if ($attempt) { Start-Sleep -Seconds 15 }
-            $entries = Invoke-RestMethod "${index}?check=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+            $response = Invoke-WebRequest -Uri $index -Headers @{ 'Cache-Control' = 'no-cache' }
+            $entries = [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
             if (Test-Manifest $entries) { break }
+            $found = $entries | Where-Object InternalName -CEQ 'AutoRelicWeapon'
+            Write-Host "Subscription has $($found.AssemblyVersion) at $($found.DownloadLinkInstall)"
           }
           if (!(Test-Manifest $entries)) { throw 'Subscription is not ready. Keeping older releases.' }
 
