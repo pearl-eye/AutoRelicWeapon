@@ -73,13 +73,22 @@ jobs:
           }
           if (!(Test-Manifest $entries)) { throw 'Subscription is not ready. Keeping older releases.' }
 
+          function Get-RequiredAsset($release, $name) {
+            $found = @($release.assets | Where-Object name -CEQ $name)
+            if ($found.Count -ne 1 -or $found[0].state -cne 'uploaded' -or
+                $found[0].id -le 0 -or $found[0].size -le 0) { throw "Missing or invalid $name" }
+            return $found[0]
+          }
+
           $files = @{ 'latest.zip' = $zip; 'repo.json' = "$public/latest/download/repo.json"; 'icon.png' = $icon }
+          $verified = @{}
           foreach ($name in $files.Keys) {
-            $asset = $latest.assets | Where-Object name -CEQ $name
-            if ($asset.state -ne 'uploaded' -or $asset.size -le 0) { throw "Missing $name" }
+            $asset = Get-RequiredAsset $latest $name
             $path = Join-Path $env:RUNNER_TEMP $name
             Invoke-WebRequest -Uri $files[$name] -OutFile $path -MaximumRetryCount 2 -RetryIntervalSec 3
-            if ("sha256:$((Get-FileHash -LiteralPath $path).Hash)" -ne $asset.digest) { throw "Invalid $name" }
+            if ((Get-Item -LiteralPath $path).Length -ne $asset.size -or
+                "sha256:$((Get-FileHash -LiteralPath $path).Hash)" -ne $asset.digest) { throw "Invalid $name" }
+            $verified[$name] = $asset
           }
           $manifest = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'repo.json') | ConvertFrom-Json
           if (!(Test-Manifest $manifest)) { throw 'Invalid release manifest.' }
@@ -95,9 +104,6 @@ jobs:
             $candidate = Invoke-RestMethod "$api/$($release.id)" -Headers $headers
             if ($candidate.draft -or $candidate.prerelease -or $candidate.tag_name -cne $release.tag_name -or
                 $candidate.published_at -ne $release.published_at) { continue }
-            $current = Invoke-RestMethod "$api/latest" -Headers $headers
-            if ($current.id -ne $latest.id -or $current.updated_at -ne $latest.updated_at -or
-                $current.tag_name -cne $latest.tag_name) { throw 'Latest release changed.' }
             # Asset IDs are unique. Do not remove any older release until every
             # plugin ZIP download count observed now is included in the public ledger.
             $oldZips = @($candidate.assets | Where-Object name -CEQ 'latest.zip')
@@ -114,6 +120,17 @@ jobs:
             if (!$covered) {
               Write-Warning "Download history is not caught up for $($release.tag_name); keeping it for the next retry."
               continue
+            }
+            # The download badge edits the release body and updated_at without changing the verified files.
+            $current = Invoke-RestMethod "$api/latest" -Headers $headers
+            if ($current.id -ne $latest.id -or $current.tag_name -cne $latest.tag_name -or
+                $current.published_at -ne $latest.published_at -or $current.target_commitish -cne $latest.target_commitish -or
+                $current.draft -ne $false -or $current.prerelease -ne $false) { throw 'Latest release changed.' }
+            foreach ($name in $verified.Keys) {
+              $file = Get-RequiredAsset $current $name
+              $prior = $verified[$name]
+              if ($file.id -ne $prior.id -or $file.size -ne $prior.size -or
+                  $file.digest -ne $prior.digest) { throw "Latest release asset changed: $name" }
             }
             Write-Host "Removing $($release.tag_name), keeping $($latest.tag_name)"
             Invoke-RestMethod "$api/$($release.id)" -Headers $headers -Method Delete
